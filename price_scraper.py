@@ -59,23 +59,15 @@ DISTRIBUTOR_DB = {
 # --- SCRAPER LOGIC ---
 
 def is_generic_passive(part_num):
-    """Detects if a part number is a generic passive component value (e.g., 10uF, 4.7K)"""
     s = str(part_num).strip().lower().replace(" ", "")
-    
-    # Capacitors: e.g., 10uf, 0.1uf, 100nf, 22pf
     if re.match(r'^\d+(?:\.\d+)?[umpn]?f$', s): return True
-    # Resistors Format 1: e.g., 4.7k, 10m, 2r, 100r
     if re.match(r'^\d+(?:\.\d+)?[krm]$', s): return True
-    # Resistors Format 2: e.g., 4k7, 2r2
     if re.match(r'^\d+[krm]\d+$', s): return True
-    # Resistors Format 3: explicit ohms
     if re.match(r'^\d+(?:\.\d+)?(?:ohm|ohms|\u03a9)$', s): return True
-    # Inductors: e.g., 10uh, 2.2mh
     if re.match(r'^\d+(?:\.\d+)?[umpn]?h$', s): return True
-    
     return False
 
-def search_findchips(part_number, target_qty, allowed_distributors, log_callback, exact_match=False, allow_partial=False, footprint=None):
+def search_findchips(part_number, target_qty, allowed_distributors, log_callback, exact_match=False, allow_partial=False, footprint=None, optimize_tiers=False):
     safe_part_num = urllib.parse.quote(part_number)
     url = f"https://www.findchips.com/search/{safe_part_num}"
     
@@ -105,38 +97,30 @@ def search_findchips(part_number, target_qty, allowed_distributors, log_callback
             
         rows = block.find_all('tr', class_='row')
         for row in rows:
-            # Extract Found Part Number
             part_td = row.find('td', class_='td-part')
             found_part = part_td.get_text(strip=True) if part_td else ""
             
-            # --- FIXED DESCRIPTION EXTRACTION ---
-            # We now specifically target the span containing the clean description
             desc_span = row.find('span', class_='td-description')
             description = desc_span.get_text(strip=True) if desc_span else ""
             
             if exact_match and found_part != part_number:
                 continue
-            
+                
             if footprint:
                 footprint_str = str(footprint).strip().lower()
                 if footprint_str not in found_part.lower() and footprint_str not in description.lower():
                     continue
-           
-            # Extract Stock
+            
             stock_td = row.find('td', class_='td-stock')
             stock = 0
             if stock_td:
-               # Remove commas first (e.g., 228,000 -> 228000)
                 stock_str = stock_td.get_text(strip=True).replace(',', '')
-                # Use Regex to find the first sequence of digits in the string
                 match = re.search(r'\d+', stock_str)
                 if match:
                     stock = int(match.group())
             
             if stock <= 0: continue 
-            if not allow_partial and stock < target_qty: continue
             
-            # Extract Link
             link = ""
             buy_btn = row.find('a', class_=lambda c: c and 'buy' in c.lower(), href=True)
             if not buy_btn:
@@ -148,7 +132,6 @@ def search_findchips(part_number, target_qty, allowed_distributors, log_callback
                 elif link.startswith('/'):
                     link = f"https://www.findchips.com{link}"
             
-            # Extract Pricing Tiers
             price_list = row.find('ul', class_='price-list')
             if not price_list: continue 
             
@@ -165,7 +148,7 @@ def search_findchips(part_number, target_qty, allowed_distributors, log_callback
             
             if not tiers: continue
             tiers.sort(key=lambda x: x[0], reverse=True) 
-
+            
             available_inventory.append({
                 "supplier": raw_name,
                 "stock": stock,
@@ -176,67 +159,76 @@ def search_findchips(part_number, target_qty, allowed_distributors, log_callback
     if not available_inventory: 
         return []
 
-    print(available_inventory)
     purchases = []
     remaining_qty = target_qty
     
-    if not allow_partial:
-        valid_options = []
-        for inv in available_inventory:
-            if inv['stock'] < target_qty: continue
-            applicable_price = None
-            for t_qty, t_price in inv['tiers']:
-                if target_qty >= t_qty:
-                    applicable_price = t_price
-                    break 
-            if applicable_price is not None:
-                valid_options.append({
-                    "supplier": inv['supplier'], 
-                    "price": applicable_price, 
-                    "qty": target_qty, 
-                    "link": inv['link']
-                })
-        
-        if valid_options:
-            return [min(valid_options, key=lambda x: x['price'])]
-        return []
-
+    # UNIFIED ADVANCED GREEDY LOOP
     while remaining_qty > 0 and available_inventory:
-        best_idx = -1
-        best_price = float('inf')
-        best_buy_qty = 0
+        options = []
         
         for idx, inv in enumerate(available_inventory):
             if inv['stock'] <= 0: continue
-            
+            # If partial is false, they MUST have enough stock to finish the job
+            if not allow_partial and inv['stock'] < remaining_qty: 
+                continue 
+                
             possible_buy_qty = min(remaining_qty, inv['stock'])
             
-            applicable_price = None
+            # --- Base Option (Buy EXACTLY what we need from them) ---
+            exact_price = None
             for t_qty, t_price in inv['tiers']:
                 if possible_buy_qty >= t_qty:
-                    applicable_price = t_price
+                    exact_price = t_price
                     break
                     
-            if applicable_price is not None and applicable_price < best_price:
-                best_price = applicable_price
-                best_idx = idx
-                best_buy_qty = possible_buy_qty
+            exact_cost = float('inf')
+            if exact_price is not None:
+                exact_cost = exact_price * possible_buy_qty
+                options.append({'idx': idx, 'qty': possible_buy_qty, 'price': exact_price, 'cost': exact_cost})
                 
-        if best_idx == -1: break
+            # --- Over-buy Option (Check if meeting an MOQ or higher tier is CHEAPER total) ---
+            if optimize_tiers:
+                best_overbuy = None
+                for t_qty, t_price in inv['tiers']:
+                    if t_qty > possible_buy_qty and t_qty <= inv['stock']:
+                        overbuy_cost = t_qty * t_price
+                        # Only accept overbuy if strictly cheaper overall
+                        if overbuy_cost < exact_cost:
+                            # Tie breaker: if cost is equal, prefer the smaller qty
+                            if best_overbuy is None or overbuy_cost < best_overbuy['cost'] or (overbuy_cost == best_overbuy['cost'] and t_qty < best_overbuy['qty']):
+                                best_overbuy = {'idx': idx, 'qty': t_qty, 'price': t_price, 'cost': overbuy_cost}
+                if best_overbuy:
+                    options.append(best_overbuy)
+                    
+        if not options: break
+        
+        # Split options into Full Fulfillments vs Partial Fulfillments
+        full_options = [o for o in options if o['qty'] >= remaining_qty]
+        
+        if full_options:
+            # We can finish the order! Pick the absolute lowest total checkout cost.
+            # Tie breaker: If costs are identical, buy the smaller quantity.
+            best_option = min(full_options, key=lambda x: (x['cost'], x['qty']))
+        else:
+            if not allow_partial: break
+            # We are forced into a partial order. Pick the absolute lowest unit price.
+            # Tie breaker: If prices are identical, grab the largest quantity to minimize shipping packages.
+            best_option = min(options, key=lambda x: (x['price'], -x['qty']))
             
-        best_option = available_inventory[best_idx]
+        best_idx = best_option['idx']
+        inv_chosen = available_inventory[best_idx]
+        
         purchases.append({
-            "supplier": best_option['supplier'],
-            "price": best_price,
-            "qty": best_buy_qty,
-            "link": best_option['link']
+            "supplier": inv_chosen['supplier'],
+            "price": best_option['price'],
+            "qty": best_option['qty'],
+            "link": inv_chosen['link']
         })
         
-        remaining_qty -= best_buy_qty
-        available_inventory[best_idx]['stock'] -= best_buy_qty
+        remaining_qty -= best_option['qty']
+        inv_chosen['stock'] -= best_option['qty']
         
     return purchases
-
 
 def load_smart_bom(filepath):
     df_raw = pd.read_excel(filepath, header=None)
@@ -264,7 +256,7 @@ class BOMScraperApp:
     def __init__(self, root):
         self.root = root
         self.root.title("BOM Pricer & Smart Routing")
-        self.root.geometry("850x750")
+        self.root.geometry("850x770")
         
         self.input_file = tk.StringVar()
         self.output_file = tk.StringVar(value="Production_Cost_Report.xlsx")
@@ -272,6 +264,7 @@ class BOMScraperApp:
         
         self.exact_match_var = tk.BooleanVar(value=False)
         self.partial_orders_var = tk.BooleanVar(value=True)
+        self.optimize_passives_var = tk.BooleanVar(value=True)
         
         self.vars = {key: tk.BooleanVar(value=True) for key in DISTRIBUTOR_DB.keys()}
 
@@ -295,6 +288,7 @@ class BOMScraperApp:
         
         tk.Checkbutton(top_frame, text="Require Exact Match (Case-Sensitive)", variable=self.exact_match_var).grid(row=3, column=1, sticky="w", padx=5)
         tk.Checkbutton(top_frame, text="Allow Partial Orders (Multiple Suppliers)", variable=self.partial_orders_var).grid(row=4, column=1, sticky="w", padx=5)
+        tk.Checkbutton(top_frame, text="Optimize Passives (Buy extra to meet MOQs or lower total cost)", variable=self.optimize_passives_var).grid(row=5, column=1, sticky="w", padx=5)
 
         group_frame = tk.LabelFrame(self.root, text="Quick Selection Groups")
         group_frame.pack(fill="x", padx=10, pady=5)
@@ -408,6 +402,7 @@ class BOMScraperApp:
         out_file = self.output_file.get()
         exact_match = self.exact_match_var.get()
         allow_partial = self.partial_orders_var.get()
+        auto_optimize_passives = self.optimize_passives_var.get()
         
         self.log(f"Loading {in_file}...")
         df, part_col, qty_col, footprint_col = load_smart_bom(in_file)
@@ -425,21 +420,18 @@ class BOMScraperApp:
             qty_per_board = row[qty_col]
             target_qty = qty_per_board * num_boards
             
-            # 1. Look for footprint data in the sheet
             footprint_val = None
             if footprint_col and pd.notna(row[footprint_col]):
                 val = str(row[footprint_col]).strip()
                 if val.lower() != 'nan' and val != '': 
                     footprint_val = val
             
-            # 2. Check if the part number is generic. If it IS, apply the footprint filter.
-            active_footprint = None
-            if is_generic_passive(part_num) and footprint_val:
-                active_footprint = footprint_val
+            is_generic = is_generic_passive(part_num)
+            active_footprint = footprint_val if (is_generic and footprint_val) else None
+            optimize_tiers = True if (is_generic and auto_optimize_passives) else False
             
             log_str = f"Searching: {part_num} | Need: {target_qty} pcs..."
-            if active_footprint: 
-                log_str += f" | (Generic Detected -> Enforcing Footprint: {active_footprint})"
+            if active_footprint: log_str += f" | (Generic -> Footprint Req: {active_footprint})"
             self.log(log_str)
             
             purchases = search_findchips(
@@ -449,7 +441,8 @@ class BOMScraperApp:
                 log_callback=self.log,
                 exact_match=exact_match,
                 allow_partial=allow_partial,
-                footprint=active_footprint
+                footprint=active_footprint,
+                optimize_tiers=optimize_tiers
             )
             
             if purchases:
@@ -485,7 +478,9 @@ class BOMScraperApp:
                 for p in purchases:
                     self.log(f"  -> BOUGHT: {p['qty']} from {p['supplier']} at ${p['price']:.4f}/ea")
                 
-                if fulfilled_total < target_qty:
+                if fulfilled_total > target_qty:
+                    self.log(f"  -> OPTIMIZED: Bought {fulfilled_total} pcs instead of {target_qty} for cheaper total cost.")
+                elif fulfilled_total < target_qty:
                     self.log(f"  -> WARNING: Only sourced {fulfilled_total}/{target_qty} pieces.")
                     missing_parts_list.append(f"{part_num} (Short {target_qty - fulfilled_total} pcs)")
             else:
